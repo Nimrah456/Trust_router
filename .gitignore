@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Environment & secrets
+.env
+
+# Data & artifacts (do not commit raw/processed datasets or model outputs)
+data/raw/
+data/processed/
+data/labels/
+reports/figures/
+*.csv
+*.parquet
+*.jsonl
+*.joblib
+*.pkl
+
+# Keep .gitkeep files
+!.gitkeep
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

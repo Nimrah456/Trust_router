@@ -1,0 +1,65 @@
+# Trust Router Configuration
+
+project:
+  name: "Trust Router"
+  random_seed: 42
+
+cfpb:
+  api_base_url: "https://www.consumerfinance.gov/data-research/consumer-complaints/search/api/v1/"
+  # Single financial product with rich narratives & financial amounts
+  product: "Credit card"
+  date_received_min: "2023-01-01"
+  date_received_max: "2025-12-31"
+  sample_size: 2000
+  page_size: 100
+  request_timeout_sec: 30
+  raw_output_path: "data/raw/cfpb_complaints_sample.jsonl"
+
+dataset:
+  tuning_size: 200
+  test_size: 300
+  agreement_overlap_size: 100
+  min_narrative_chars: 40
+  template_jaccard_threshold: 0.90
+
+labels:
+  problem_types:
+    - "billing_or_fee_dispute"
+    - "fraud_or_unauthorized"
+    - "account_closure_or_access"
+    - "customer_service_or_communication"
+    - "credit_reporting_or_collections"
+    - "rewards_or_terms"
+    - "other"
+  contacted_company_values:
+    - "yes"
+    - "no"
+    - "unclear"
+  urgency_values:
+    - "high"
+    - "normal"
+
+ollama:
+  base_url: "http://localhost:11434"
+  # Small models chosen to fit standard consumer laptops (8-16 GB RAM)
+  # Verify installed tags with `ollama list`
+  models:
+    qwen: "qwen3.5:4b"
+    gemma: "gemma4:e2b"
+  runs_per_complaint: 3
+  temperature: 0.3
+  max_retries: 3
+  timeout_sec: 120
+  batch_output_dir: "data/processed/slm_extractions"
+
+routing:
+  max_allowed_error_rate: 0.05
+  min_tuning_cases_for_threshold: 20
+
+evaluation:
+  bootstrap_iterations: 1000
+  confidence_level: 0.95
+  short_text_max_words: 75
+  long_text_min_words: 200
+  heavy_redaction_min_ratio: 0.05
+  report_output_dir: "reports"
