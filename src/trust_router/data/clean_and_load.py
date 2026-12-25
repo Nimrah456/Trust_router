@@ -133,18 +133,36 @@ def assign_splits(
 
 
 def process_raw_complaints(cfg: AppConfig, raw_path: Path | None = None) -> pd.DataFrame:
-    """Load raw JSONL, clean text, compute stats, deduplicate, and assign splits."""
+    """Load raw JSONL, skip malformed records safely, clean text, deduplicate, and split."""
     src = raw_path or resolve_path(cfg.cfpb.raw_output_path)
+    if not src.exists():
+        raise FileNotFoundError(f"Raw complaints file not found: {src}")
+
     records: list[dict[str, Any]] = []
+    malformed_lines = 0
     with src.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            if line:
-                records.append(json.loads(line))
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                if not isinstance(rec, dict) or not str(rec.get("complaint_id") or "").strip():
+                    malformed_lines += 1
+                    continue
+                records.append(rec)
+            except json.JSONDecodeError:
+                malformed_lines += 1
+                continue
+
+    if malformed_lines:
+        print(f"Warning: skipped {malformed_lines} malformed or ID-less JSONL lines in {src}")
 
     rows = []
     for rec in records:
         raw_text = rec.get("complaint_what_happened", "") or ""
+        if not isinstance(raw_text, str):
+            continue
         cleaned = clean_narrative(raw_text)
         if len(cleaned) < cfg.dataset.min_narrative_chars:
             continue
@@ -152,7 +170,7 @@ def process_raw_complaints(cfg: AppConfig, raw_path: Path | None = None) -> pd.D
         red_count, red_ratio = compute_redaction_stats(cleaned)
         rows.append(
             {
-                "complaint_id": str(rec["complaint_id"]),
+                "complaint_id": str(rec["complaint_id"]).strip(),
                 "date_received": rec.get("date_received"),
                 "product": rec.get("product"),
                 "sub_product": rec.get("sub_product"),
@@ -172,9 +190,34 @@ def process_raw_complaints(cfg: AppConfig, raw_path: Path | None = None) -> pd.D
             }
         )
 
+    if not rows:
+        return pd.DataFrame(
+            columns=[
+                "complaint_id",
+                "date_received",
+                "product",
+                "sub_product",
+                "issue",
+                "sub_issue",
+                "company",
+                "state",
+                "submitted_via",
+                "timely_response",
+                "narrative",
+                "narrative_clean",
+                "narrative_hash",
+                "word_count",
+                "char_count",
+                "redaction_token_count",
+                "redaction_ratio",
+                "is_exact_duplicate",
+                "is_template_duplicate",
+                "split",
+                "in_agreement_sample",
+            ]
+        )
+
     df = pd.DataFrame(rows)
-    if df.empty:
-        return df
 
     df = df.drop_duplicates(subset=["complaint_id"], keep="first").reset_index(drop=True)
     df = detect_duplicates_and_templates(
@@ -272,6 +315,10 @@ def main() -> None:
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_csv, index=False)
     print(f"Saved {len(df)} cleaned complaints to {out_csv}")
+    if df.empty:
+        print("Warning: dataset is empty; skipping duplicate summary and PostgreSQL load.")
+        return
+
     print(
         f"Exact duplicates: {int(df['is_exact_duplicate'].sum())}, "
         f"Template duplicates: {int(df['is_template_duplicate'].sum())}"

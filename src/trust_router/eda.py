@@ -21,6 +21,16 @@ def generate_eda_report(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     total = len(df)
+    if total == 0:
+        lines = [
+            "# Trust Router — Exploratory Data Analysis (EDA) Report",
+            "",
+            "No complaints available in input dataset.",
+        ]
+        output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"Wrote empty-dataset EDA report to {output_path}")
+        return output_path
+
     exact_dups = int(df["is_exact_duplicate"].sum())
     tmpl_dups = int(df["is_template_duplicate"].sum())
     unique_df = df[(~df["is_exact_duplicate"]) & (~df["is_template_duplicate"])]

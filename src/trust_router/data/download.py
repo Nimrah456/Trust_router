@@ -30,8 +30,9 @@ def fetch_cfpb_page(
     frm: int,
     size: int,
     timeout: int = 30,
+    max_retries: int = 3,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Fetch a single page from the CFPB Consumer Complaint Database API."""
+    """Fetch a single page from the CFPB Consumer Complaint Database API with retries."""
     params = {
         "product": product,
         "has_narrative": "true",
@@ -43,9 +44,23 @@ def fetch_cfpb_page(
         "format": "json",
         "no_aggs": "true",
     }
-    resp = session.get(base_url, params=params, timeout=timeout)
-    resp.raise_for_status()
-    payload = resp.json()
+    last_exc: Exception | None = None
+    payload: dict[str, Any] = {}
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = session.get(base_url, params=params, timeout=timeout)
+            if resp.status_code in (429, 500, 502, 503, 504):
+                raise requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
+            resp.raise_for_status()
+            payload = resp.json()
+            last_exc = None
+            break
+        except (requests.RequestException, ValueError) as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                time.sleep(min(2**attempt, 8))
+    if last_exc is not None:
+        raise last_exc
 
     hits_obj = payload.get("hits", {})
     raw_hits = hits_obj.get("hits", []) if isinstance(hits_obj, dict) else []
@@ -54,13 +69,16 @@ def fetch_cfpb_page(
 
     records = []
     for hit in raw_hits:
+        if not isinstance(hit, dict):
+            continue
         src = _extract_hit_source(hit)
+        cid = str(src.get("complaint_id") or "").strip()
         narrative = (src.get("complaint_what_happened") or "").strip()
-        if not narrative:
+        if not cid or not narrative:
             continue
         records.append(
             {
-                "complaint_id": str(src.get("complaint_id", "")),
+                "complaint_id": cid,
                 "date_received": src.get("date_received"),
                 "product": src.get("product"),
                 "sub_product": src.get("sub_product"),

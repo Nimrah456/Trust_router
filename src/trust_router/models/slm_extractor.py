@@ -196,14 +196,41 @@ def upsert_slm_run_db(cfg: AppConfig, record: dict[str, Any]) -> None:
         conn.commit()
 
 
+def check_ollama_model_available(
+    base_url: str,
+    model_name: str,
+    timeout_sec: int = 10,
+) -> tuple[bool, list[str]]:
+    """Query Ollama /api/tags to verify server reachability and model availability."""
+    url = f"{base_url.rstrip('/')}/api/tags"
+    resp = requests.get(url, timeout=timeout_sec)
+    resp.raise_for_status()
+    models = resp.json().get("models", [])
+    installed = [str(m.get("name", "")) for m in models if isinstance(m, dict)]
+    available = any(
+        tag == model_name or tag.split(":")[0] == model_name
+        for tag in installed
+    )
+    return available, installed
+
+
 def run_batch_extraction(
     cfg: AppConfig,
     model_name: str,
     complaints_df: pd.DataFrame,
     splits: tuple[str, ...] = ("tuning", "test"),
     skip_db: bool = False,
+    verify_model: bool = True,
 ) -> Path:
     """Run resumable multi-run extraction for a given Ollama model."""
+    if verify_model:
+        ok, installed = check_ollama_model_available(cfg.ollama.base_url, model_name)
+        if not ok:
+            raise RuntimeError(
+                f"Ollama model '{model_name}' not found on {cfg.ollama.base_url}. "
+                f"Installed tags: {installed}. Run `ollama pull {model_name}` first."
+            )
+
     out_dir = resolve_path(cfg.ollama.batch_output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     batch_file = out_dir / f"{_safe_filename(model_name)}.jsonl"

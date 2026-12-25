@@ -18,7 +18,44 @@ from trust_router.eval.metrics import (
     mcnemar_test,
 )
 from trust_router.models.baseline import CLASSIFICATION_FIELDS
-from trust_router.routing.confidence import is_case_correct
+from trust_router.routing.confidence import amounts_match, is_case_correct, load_slm_jsonl_dir
+
+
+def _money_amount_metrics(merged: pd.DataFrame) -> dict[str, Any]:
+    """Evaluate money_amount extraction using tolerance match and MAE on paired non-nulls."""
+    matches = []
+    abs_errors = []
+    for _, row in merged.iterrows():
+        pred = None if pd.isna(row.get("pred_money_amount")) else float(row["pred_money_amount"])
+        true = None if pd.isna(row.get("money_amount")) else float(row["money_amount"])
+        matches.append(amounts_match(pred, true))
+        if pred is not None and true is not None:
+            abs_errors.append(abs(pred - true))
+    return {
+        "tolerance_accuracy": round(float(np.mean(matches)), 4) if matches else 0.0,
+        "paired_non_null_count": int(len(abs_errors)),
+        "mae_usd": round(float(np.mean(abs_errors)), 2) if abs_errors else None,
+    }
+
+
+def _latency_summary(runs_df: pd.DataFrame | None, model_name: str) -> dict[str, Any] | None:
+    """Summarize per-run latency and JSON validity rate for a given model."""
+    if runs_df is None or runs_df.empty:
+        return None
+    sub = runs_df[runs_df["model_name"].astype(str) == str(model_name)]
+    if sub.empty:
+        return None
+    lat = pd.to_numeric(sub["latency_ms"], errors="coerce").dropna()
+    valid_rate = float(sub["valid_json"].mean()) if "valid_json" in sub.columns else 0.0
+    if lat.empty:
+        return {"run_count": int(len(sub)), "valid_json_rate": round(valid_rate, 4)}
+    return {
+        "run_count": int(len(sub)),
+        "valid_json_rate": round(valid_rate, 4),
+        "mean_latency_ms": round(float(lat.mean()), 2),
+        "median_latency_ms": round(float(lat.median()), 2),
+        "p95_latency_ms": round(float(np.quantile(lat, 0.95)), 2),
+    }
 
 
 def evaluate_locked_test(
@@ -27,8 +64,9 @@ def evaluate_locked_test(
     labels_df: pd.DataFrame,
     routing_df: pd.DataFrame,
     baseline_df: pd.DataFrame | None = None,
+    runs_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
-    """Evaluate all models on the 300 locked test cases and return structured metrics."""
+    """Evaluate all models on the 300 locked test cases without dropping missing predictions."""
     primary = labels_df[labels_df["annotator_id"] == "primary"].copy()
     test_complaints = complaints_df[complaints_df["split"] == "test"].copy()
     test_gt = test_complaints.merge(primary, on="complaint_id", how="inner")
@@ -38,22 +76,36 @@ def evaluate_locked_test(
 
     results: dict[str, Any] = {
         "n_test_labelled": len(test_gt),
+        "confidence_note": (
+            "overall_confidence measures 3-run prediction consistency, "
+            "not a calibrated probability of correctness."
+        ),
         "models": {},
     }
 
     if baseline_df is not None and not baseline_df.empty:
-        base_merged = test_gt.merge(baseline_df, on="complaint_id", how="inner")
+        base_merged = test_gt.merge(baseline_df, on="complaint_id", how="left")
+        base_missing = int(base_merged[f"pred_{CLASSIFICATION_FIELDS[0]}"].isna().sum())
         base_fields = {}
         for f in CLASSIFICATION_FIELDS:
             y_t = base_merged[f].astype(str).tolist()
-            y_p = base_merged[f"pred_{f}"].astype(str).tolist()
+            y_p = base_merged[f"pred_{f}"].fillna("missing").astype(str).tolist()
             base_fields[f] = classification_metrics(y_t, y_p)
-        results["baseline"] = {"fields": base_fields}
+        results["baseline"] = {
+            "missing_prediction_count": base_missing,
+            "fields": base_fields,
+        }
 
     for model_name, m_df in routing_df.groupby("model_name"):
-        merged = test_gt.merge(m_df, on="complaint_id", how="inner")
-        if merged.empty:
-            continue
+        merged = test_gt.merge(m_df, on="complaint_id", how="left")
+        missing_mask = merged["routed_to"].isna()
+        missing_count = int(missing_mask.sum())
+        if missing_count > 0:
+            merged.loc[missing_mask, "routed_to"] = "human_review"
+            merged.loc[missing_mask, "overall_confidence"] = 0.0
+            merged.loc[missing_mask, "threshold_used"] = (
+                float(m_df["threshold_used"].iloc[0]) if not m_df.empty else 1.0
+            )
 
         merged["is_correct"] = merged.apply(lambda r: is_case_correct(r, r), axis=1)
 
@@ -84,7 +136,7 @@ def evaluate_locked_test(
                         columns={f"pred_{f}": f"base_pred_{f}"}
                     ),
                     on="complaint_id",
-                    how="inner",
+                    how="left",
                 )
                 mcnemar_vs_baseline[f] = mcnemar_test(
                     paired[f].astype(str).tolist(),
@@ -135,6 +187,7 @@ def evaluate_locked_test(
         }
 
         results["models"][str(model_name)] = {
+            "missing_prediction_count": missing_count,
             "threshold_used": float(merged["threshold_used"].iloc[0]),
             "overall_exact_accuracy": round(float(merged["is_correct"].mean()), 4),
             "automated_share": auto_share,
@@ -143,6 +196,8 @@ def evaluate_locked_test(
             "automated_error_rate_ci95": [err_lo, err_hi],
             "ece": ece,
             "reliability_bins": rel_df.to_dict(orient="records"),
+            "money_amount_metrics": _money_amount_metrics(merged),
+            "latency": _latency_summary(runs_df, str(model_name)),
             "fields": field_stats,
             "mcnemar_vs_baseline": mcnemar_vs_baseline,
             "subgroups": subgroups,
@@ -236,8 +291,12 @@ def main() -> None:
     routing_df = pd.read_csv(resolve_path(args.routing_csv), dtype={"complaint_id": str})
     base_path = resolve_path(args.baseline_csv)
     baseline_df = pd.read_csv(base_path, dtype={"complaint_id": str}) if base_path.exists() else None
+    batch_dir = resolve_path(cfg.ollama.batch_output_dir)
+    runs_df = load_slm_jsonl_dir(batch_dir) if batch_dir.exists() else None
 
-    results = evaluate_locked_test(cfg, complaints_df, labels_df, routing_df, baseline_df)
+    results = evaluate_locked_test(
+        cfg, complaints_df, labels_df, routing_df, baseline_df, runs_df=runs_df
+    )
 
     report_dir = resolve_path(cfg.evaluation.report_output_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
